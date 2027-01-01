@@ -1145,12 +1145,361 @@
   }
   const screen = $("#screen"),
     overlay = $("#overlay");
+  let toastObserver = null,
+    toastFrame = 0;
+
+  function clearToastSpace() {
+    document.body.classList.remove("toast-poster-space", "toast-upload-space");
+    document.body.style.removeProperty("--toast-space");
+  }
+
+  function hideToast() {
+    $("#toast").hidden = true;
+    $("#toast").classList.remove("toast-compact");
+    clearToastSpace();
+    if (toastObserver) {
+      toastObserver.disconnect();
+      toastObserver = null;
+    }
+    if (toastFrame) {
+      cancelAnimationFrame(toastFrame);
+      toastFrame = 0;
+    }
+  }
+
+  function placeToast(keepPosition = false) {
+    const el = $("#toast");
+    if (!el || el.hidden) return;
+    const vv = window.visualViewport;
+    const vw = window.innerWidth;
+    const vTop = Math.max(0, vv?.offsetTop || 0);
+    const vBottom = vTop + (vv?.height || innerHeight);
+    const modalOpen = !overlay.hidden;
+    const modal = modalOpen ? $(".sheet", overlay) : null;
+    const modalRect = modal ? modal.getBoundingClientRect() : null;
+
+    const intersection = (a, b, gap = 0) => {
+      const w = Math.min(a.right + gap, b.right) - Math.max(a.left - gap, b.left);
+      const h = Math.min(a.bottom + gap, b.bottom) - Math.max(a.top - gap, b.top);
+      return w > 0 && h > 0 ? w * h : 0;
+    };
+    const subtract = (a, b) => {
+      if (!b || !intersection(a, b)) return [a];
+      const parts = [];
+      const top = Math.max(a.top, b.top),
+        bottom = Math.min(a.bottom, b.bottom);
+      if (a.top < top) parts.push({ ...a, bottom: top });
+      if (bottom < a.bottom) parts.push({ ...a, top: bottom });
+      if (a.left < b.left)
+        parts.push({ left: a.left, right: b.left, top, bottom });
+      if (b.right < a.right)
+        parts.push({ left: b.right, right: a.right, top, bottom });
+      return parts;
+    };
+
+    const collect = () => {
+      const obstacles = [];
+      const cache = new Map();
+      const info = (node) => {
+        if (!cache.has(node)) {
+          const cs = getComputedStyle(node);
+          cache.set(node, {
+            hidden:
+              node.hidden ||
+              cs.display === "none" ||
+              cs.visibility === "hidden" ||
+              Number(cs.opacity) === 0,
+            x: cs.overflowX,
+            y: cs.overflowY,
+          });
+        }
+        return cache.get(node);
+      };
+      const add = (node, rect, critical = true) => {
+        if (!rect || rect.width <= 0 || rect.height <= 0) return;
+        let r = {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+        };
+        if (info(node).hidden) return;
+        for (let n = node.parentElement; n && n !== document.body; n = n.parentElement) {
+          const s = info(n);
+          if (s.hidden) return;
+          if (s.x !== "visible" || s.y !== "visible") {
+            const b = n.getBoundingClientRect();
+            if (s.x !== "visible") {
+              r.left = Math.max(r.left, b.left);
+              r.right = Math.min(r.right, b.right);
+            }
+            if (s.y !== "visible") {
+              r.top = Math.max(r.top, b.top);
+              r.bottom = Math.min(r.bottom, b.bottom);
+            }
+          }
+        }
+        r.left = Math.max(r.left, 0);
+        r.right = Math.min(r.right, vw);
+        r.top = Math.max(r.top, vTop);
+        r.bottom = Math.min(r.bottom, vBottom);
+        if (r.right <= r.left || r.bottom <= r.top) return;
+        const background = modalOpen && !overlay.contains(node);
+        for (const part of background ? subtract(r, modalRect) : [r])
+          obstacles.push({ ...part, critical, background });
+      };
+
+      const roots = [document.querySelector("#app")];
+      if (modalOpen) roots.push(overlay);
+      for (const root of roots) {
+        if (!root) continue;
+        for (const node of root.querySelectorAll(
+          'button, a[href], input:not([type="file"]), textarea, select, summary, label.choice, [role="button"], h1, h2, h3, .context, .brand, .avatar, .ready-envelope, img, canvas, svg, progress, [role="progressbar"], .progress',
+        )) {
+          if (node.parentElement?.closest("svg")) continue;
+          let rect = node.getBoundingClientRect();
+          // 海报两侧的留白可以放提示，但不能压到海报本身。
+          if (
+            node.matches("#invite-poster") &&
+            node.naturalWidth &&
+            node.naturalHeight
+          ) {
+            const cs = getComputedStyle(node);
+            if (cs.objectFit === "contain") {
+              const scale = Math.min(
+                rect.width / node.naturalWidth,
+                rect.height / node.naturalHeight,
+              );
+              const w = node.naturalWidth * scale,
+                h = node.naturalHeight * scale;
+              const left = rect.left + (rect.width - w) / 2,
+                top = rect.top + (rect.height - h) / 2;
+              rect = { left, top, right: left + w, bottom: top + h, width: w, height: h };
+            }
+          }
+          const critical =
+            node.matches(
+              'button, a[href], input, textarea, select, summary, label.choice, [role="button"], h1, h2, h3, .context, .brand',
+            );
+          add(node, rect, critical);
+        }
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let text;
+        while ((text = walker.nextNode())) {
+          if (!text.textContent.trim()) continue;
+          const parent = text.parentElement;
+          if (!parent || parent.closest("svg")) continue;
+          const range = document.createRange();
+          range.selectNodeContents(text);
+          const critical = Boolean(
+            parent.closest('h1, h2, h3, .context, .brand, button, a, label.choice'),
+          );
+          for (const rect of range.getClientRects()) add(parent, rect, critical);
+        }
+      }
+      return obstacles;
+    };
+
+    const search = (obstacles) => {
+      const box = el.getBoundingClientRect();
+      const w = box.width,
+        h = box.height;
+      const minTop = vTop + 6,
+        maxTop = vBottom - h - 6;
+      const app = document.querySelector("#app").getBoundingClientRect();
+      const leftBound = Math.max(6, app.left + 6);
+      const rightBound = Math.min(vw - 6, app.right - 6);
+      const center = (leftBound + rightBound - w) / 2;
+      const xs = [center];
+      const maxLeft = rightBound - w;
+      for (let x = leftBound; x <= maxLeft; x += 8) xs.push(x);
+      if (maxLeft >= leftBound) xs.push(maxLeft);
+
+      let best = null;
+      const consider = (x, y) => {
+        if (y < minTop || y > maxTop || x < 0 || x + w > vw) return;
+        const r = { left: x, right: x + w, top: y, bottom: y + h };
+        let critical = 0,
+          other = 0,
+          near = 0;
+        for (const o of obstacles) {
+          const hit = intersection(r, o, 3);
+          if (hit) {
+            if (o.critical) critical += hit;
+            else other += hit;
+          }
+          near += intersection(r, o, 10);
+        }
+        // 优先放在页面下半部分的空白处，并尽量居中。
+        const preference =
+          Math.abs(x - center) * 1.5 +
+          (y < vTop + (vBottom - vTop) * 0.45 ? 35 : 0);
+        const score =
+          critical * 100000 +
+          other * 1000 +
+          (near ? 20 + near / 100 : 0) +
+          preference;
+        if (!best || score < best.score)
+          best = { x, y, score, free: critical === 0 && other === 0 };
+      };
+
+      if (keepPosition && el.style.top && el.dataset.placed === "1") {
+        const current = el.getBoundingClientRect();
+        consider(current.left, current.top);
+        if (best?.free) return best;
+        best = null;
+      }
+      // 先检查居中位置，找到空位就不必横向偏移。
+      for (let y = Math.floor(maxTop); y >= minTop; y -= 4) consider(center, y);
+      if (best?.free) return best;
+      for (let y = Math.floor(maxTop); y >= minTop; y -= 4)
+        for (const x of xs) consider(x, y);
+      return best;
+    };
+
+    el.classList.remove("toast-compact");
+    el.style.left = "50%";
+    el.style.transform = "translateX(-50%)";
+    // 记录上一次位置，页面变化时尽量保持提示不动。
+    const previous =
+      keepPosition && el.dataset.placed === "1"
+        ? { x: Number(el.dataset.x), y: Number(el.dataset.y), compact: el.dataset.compact === "1" }
+        : null;
+    if (previous) {
+      el.classList.toggle("toast-compact", previous.compact);
+      el.style.left = previous.x + "px";
+      el.style.top = previous.y + "px";
+      el.style.transform = "none";
+    } else {
+      clearToastSpace();
+    }
+
+    let obstacles = collect();
+    let result = search(obstacles);
+    if (!result?.free) {
+      el.classList.add("toast-compact");
+      el.style.left = "50%";
+      el.style.transform = "translateX(-50%)";
+      const compact = search(obstacles);
+      if (compact && (!result || compact.score <= result.score || compact.free))
+        result = compact;
+    }
+    if (!result?.free && modalOpen && $("#invite-poster", overlay)) {
+      el.classList.add("toast-compact");
+      const h = el.getBoundingClientRect().height;
+      document.body.style.setProperty("--toast-space", Math.ceil(h + 12) + "px");
+      document.body.classList.add("toast-poster-space");
+      obstacles = collect();
+      result = search(obstacles) || result;
+      if (!result?.free) {
+        clearToastSpace();
+        result = search(collect()) || result;
+      }
+    }
+    if (!result?.free && modalOpen && modal && !document.body.classList.contains("toast-poster-space")) {
+      // 弹层内没有空位时，把提示放在弹层上方的模糊背景上。
+      el.classList.add("toast-compact");
+      el.style.left = "50%";
+      el.style.transform = "translateX(-50%)";
+
+      const aboveSheet = () => {
+        const currentSheet = modal.getBoundingClientRect();
+        const hiddenBackground = {
+          left: 0,
+          right: vw,
+          top: currentSheet.top,
+          bottom: innerHeight,
+        };
+        const criticalBackground = collect()
+          .filter((o) => o.background && o.critical)
+          .map((o) => ({...o}));
+        for (const node of modal.querySelectorAll("h1, h2, h3, button, input, textarea, select")) {
+          const b = node.getBoundingClientRect();
+          if (b.width && b.height && b.bottom > b.top) {
+            criticalBackground.push({
+              left: b.left, right: b.right, top: b.top, bottom: b.bottom, critical: true,
+            });
+          }
+        }
+        return search([...criticalBackground, { ...hiddenBackground, critical: true }]);
+      };
+
+      const above = aboveSheet();
+      if (above?.free) result = above;
+      if (!result?.free) {
+        const h = Math.ceil(el.getBoundingClientRect().height + 10);
+        document.body.style.setProperty("--toast-space", h + "px");
+        let fallback = modal.querySelector(".upload-hint") ? "toast-upload-space" : "";
+        if (fallback && !result?.free) {
+          document.body.classList.add(fallback);
+          let freed;
+          if (fallback === "toast-upload-space") {
+            const hint = modal.querySelector(".upload-hint").getBoundingClientRect();
+            const box = el.getBoundingClientRect();
+            const x = (vw - box.width) / 2;
+            const y = Math.min(vBottom - box.height - 4, hint.top + (hint.height - box.height) / 2);
+            const candidate = {left:x, right:x+box.width, top:y, bottom:y+box.height};
+            const overlaps = collect().some(o => intersection(candidate,o,1));
+            freed = !overlaps ? {x,y,free:true,score:0} : search(collect());
+          } else {
+            freed = search(collect());
+          }
+          if (freed?.free) {
+            result = freed;
+          } else {
+            clearToastSpace();
+          }
+        }
+      }
+    }
+    if (result) {
+      el.style.left = result.x + "px";
+      el.style.top = result.y + "px";
+      el.style.bottom = "auto";
+      el.style.transform = "none";
+      el.dataset.placed = "1";
+      el.dataset.x = String(result.x);
+      el.dataset.y = String(result.y);
+      el.dataset.compact = el.classList.contains("toast-compact") ? "1" : "0";
+    }
+  }
+
+  function scheduleToastPlacement() {
+    if ($("#toast").hidden || toastFrame) return;
+    toastFrame = requestAnimationFrame(() => {
+      toastFrame = 0;
+      placeToast(true);
+    });
+  }
+
   function toast(t) {
     clearTimeout(toastTimer);
-    $("#toast").textContent = t;
-    $("#toast").hidden = false;
-    toastTimer = setTimeout(() => ($("#toast").hidden = true), 3300);
+    const el = $("#toast");
+    el.textContent = t;
+    el.hidden = false;
+    delete el.dataset.placed;
+    clearToastSpace();
+    placeToast(false);
+    if (!toastObserver) {
+      toastObserver = new MutationObserver(scheduleToastPlacement);
+      const options = {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["hidden", "class", "src"],
+      };
+      toastObserver.observe(document.querySelector("#app"), options);
+      toastObserver.observe(overlay, options);
+    }
+    toastTimer = setTimeout(hideToast, 3300);
   }
+  window.addEventListener("resize", scheduleToastPlacement);
+  window.visualViewport?.addEventListener("resize", scheduleToastPlacement);
+  document.addEventListener("scroll", scheduleToastPlacement, true);
+  document.addEventListener("load", scheduleToastPlacement, true);
+  document.addEventListener("animationend", scheduleToastPlacement, true);
+  document.addEventListener("transitionend", scheduleToastPlacement, true);
   let storageWarning = false;
   function save() {
     try {
@@ -2859,7 +3208,7 @@
      <h1 class="question-prompt">${friendStem(item.prompt, "review")}</h1>
      ${bonus ? `<p class="bonus-review-answer">你猜的 <strong>${esc(chosen || "已跳过")}</strong></p><p class="bonus-review-answer">TA 会选 <strong>${esc(item.answer)}</strong></p>` : choices(item, chosen, "review")}</section>
      ${bonus ? `<p class="review-caption">正题猜中 ${baseScoreFor(attempt)} / 10，${correct ? "附加题答对，最终 100 分。" : "保留正题分数。"}</p>` : ""}
-     ${questionActions(bonus || (i === 9 && !q.bonus) ? "回到成绩单" : i === 9 ? "查看附加题" : "下一题", bonus || (i === 9 && !q.bonus) ? "result" : "next", false, "红色是猜错的，绿色是猜中的")}`;
+     ${questionActions(bonus || (i === 9 && !q.bonus) ? "回到成绩单" : i === 9 ? "查看附加题" : "下一题", bonus || (i === 9 && !q.bonus) ? "result" : "next", false, "粉色是猜错的，绿色是猜中的")}`;
   }
   function libTime(value) {
     const d = new Date(Number(value) || 0);
